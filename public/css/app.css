@@ -465,6 +465,9 @@ button.record { width: 100%; }
 .subtabs button { border: 0; background: transparent; padding: 7px 14px; border-radius: 9px; font-size: 13.5px; color: var(--muted); min-height: 36px; white-space: nowrap; }
 .subtabs button[aria-selected="true"] { background: #fff; color: var(--ink); font-weight: 600; box-shadow: var(--shadow-sm); }
 .toolbar-card { padding: 16px 18px; display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; }
+.booking-mode { flex: 1 0 100%; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+.booking-option .name { font-variant-numeric: tabular-nums; }
+.booking-option.chosen { border-color: var(--primary); background: var(--primary-soft); }
 .toolbar-card .field { min-width: 140px; }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
 .section-title h2 { font-size: 17px; }
