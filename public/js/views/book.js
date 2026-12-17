@@ -6,19 +6,6 @@ import {
 } from '../util.js';
 import { createSeatMap, seatMapLegend } from '../seatmap.js';
 
-const state = {
-  context: null,
-  roomDetail: null,
-  availability: null,
-  filters: null,
-  selectedSeat: null,
-  agreed: false,
-  busy: false,
-  queryAt: null,
-  bookingKey: null,
-  dirty: false,
-};
-
 const pad = (n) => String(n).padStart(2, '0');
 const minOf = (hhmm) => {
   const [hh, mm] = String(hhmm || '').split(':').map(Number);
@@ -41,16 +28,23 @@ function defaultTimes(plan, date) {
   return { start: timeOf(Math.max(planStart, 8 * 60)), end: timeOf(Math.min(Math.max(planStart, 8 * 60) + 60, planEnd)) };
 }
 
-async function loadRoomDetail(roomId) {
-  try {
-    state.roomDetail = await api.get(`/rooms/${roomId}`);
-  } catch {
-    state.roomDetail = null;
-  }
-}
-
 export async function renderBook(container, { navigate }) {
   let disposed = false;
+  let queryId = 0;
+  let roomRequest = 0;
+  const state = {
+    roomDetail: null, availability: null, selectedSeat: null,
+    agreed: false, busy: false, dirty: false, bookingKey: null,
+  };
+
+  async function loadRoomDetail(roomId) {
+    const request = ++roomRequest;
+    const detail = await api.get(`/rooms/${roomId}`).catch(() => null);
+    if (disposed || request !== roomRequest) return false;
+    state.roomDetail = detail;
+    return true;
+  }
+
   state.context = await api.get('/booking/context');
   const saved = JSON.parse(localStorage.getItem('srb.bookFilters') || 'null');
   const roomId = state.context.rooms.some((r) => r.id === saved?.roomId)
@@ -89,6 +83,7 @@ export async function renderBook(container, { navigate }) {
       toast('结束时间必须晚于开始时间', 'warn');
       return;
     }
+    const request = ++queryId;
     localStorage.setItem('srb.bookFilters', JSON.stringify(filters));
     state.busy = true;
     renderAll();
@@ -104,11 +99,14 @@ export async function renderBook(container, { navigate }) {
           preference: filters.preference,
         })}`,
       );
-      if (disposed) return;
+      if (disposed || request !== queryId) return;
       state.availability = data;
       state.dirty = false;
-      state.queryAt = new Date();
-      if (!preserveSelection) state.selectedSeat = null;
+      if (!preserveSelection) {
+        state.selectedSeat = null;
+        state.agreed = false;
+        state.bookingKey = null;
+      }
       if (state.selectedSeat) {
         const match = data.seats.find((s) => s.id === state.selectedSeat.id);
         if (!match || match.state !== 'available') {
@@ -118,18 +116,17 @@ export async function renderBook(container, { navigate }) {
           state.selectedSeat = match;
         }
       }
-      if (!data.open) {
-        // 保持页面可读，显示无开放说明
-      }
     } catch (error) {
-      if (disposed) return;
+      if (disposed || request !== queryId) return;
       state.availability = null;
       state.selectedSeat = null;
       state.dirty = true;
       toast(error instanceof ApiError ? error.message : '查询失败', 'error');
     } finally {
-      state.busy = false;
-      renderAll();
+      if (request === queryId) {
+        state.busy = false;
+        renderAll();
+      }
     }
   }
 
@@ -154,6 +151,9 @@ export async function renderBook(container, { navigate }) {
   }
 
   function invalidateResults() {
+    queryId++;
+    state.busy = false;
+    state.bookingKey = null;
     state.availability = null;
     state.selectedSeat = null;
     state.agreed = false;
@@ -161,12 +161,14 @@ export async function renderBook(container, { navigate }) {
     renderAll();
   }
 
-  function changeRoom(roomIdValue) {
+  async function changeRoom(roomIdValue) {
     state.filters.roomId = roomIdValue;
-    loadRoomDetail(roomIdValue).then(() => {
+    state.roomDetail = null;
+    invalidateResults();
+    if (await loadRoomDetail(roomIdValue)) {
       applyDefaultTimes();
       invalidateResults();
-    });
+    }
   }
 
   function changeDate(value) {
@@ -176,6 +178,8 @@ export async function renderBook(container, { navigate }) {
   }
 
   function selectSeat(seat) {
+    if (state.busy) return;
+    state.bookingKey = null;
     state.selectedSeat = seat;
     state.agreed = false;
     renderAll();
@@ -183,12 +187,13 @@ export async function renderBook(container, { navigate }) {
 
   async function submitBooking() {
     const seat = state.selectedSeat;
-    if (!seat) return;
+    if (!seat || state.busy || !state.availability || state.dirty) return;
     if (!state.agreed) {
       toast('请先阅读并勾选预约规则', 'warn');
       return;
     }
     state.busy = true;
+    root.inert = true;
     renderAll();
     try {
       const key = state.bookingKey || (state.bookingKey = newKey());
@@ -240,6 +245,7 @@ export async function renderBook(container, { navigate }) {
       toast(message, 'error');
       await query({ preserveSelection: true });
     } finally {
+      root.inert = false;
       state.busy = false;
       renderAll();
     }
