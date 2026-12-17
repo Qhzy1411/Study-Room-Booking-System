@@ -60,6 +60,27 @@ describe.skipIf(!executablePath)('弹性时段预约', () => {
     } finally { await page.close(); }
   });
 
+  it('分别记住两种模式的输入，切换后必须重新查询并确认', async () => {
+    const page = await open({width:1280,height:900});
+    try {
+      await page.getByRole('button', {name:'固定时段'}).click();
+      await page.getByLabel(/开始时间/).fill('10:00');
+      await page.getByLabel(/结束时间/).fill('11:00');
+      await page.getByRole('button', {name:'弹性时段'}).click();
+      expect(await page.getByLabel(/最早开始/).inputValue()).toBe('14:00');
+      expect(await page.getByLabel(/最晚结束/).inputValue()).toBe('18:00');
+      expect(await page.getByLabel(/连续时长/).inputValue()).toBe('120');
+      await page.getByRole('button', {name:'查找方案'}).click();
+      await page.locator('.booking-option button').first().click();
+      await page.locator('aside.card .check input').check();
+      await page.getByRole('button', {name:'固定时段'}).click();
+      expect(await page.getByLabel(/开始时间/).inputValue()).toBe('10:00');
+      expect(await page.getByLabel(/结束时间/).inputValue()).toBe('11:00');
+      expect(await page.locator('aside.card .check input').isChecked()).toBe(false);
+      expect(await page.getByRole('button', {name:'确认预约'}).isEnabled()).toBe(false);
+    } finally { await page.close(); }
+  });
+
   it('迟到的弹性结果不能覆盖已切换的固定时段', async () => {
     const page = await open({width:1280,height:900});
     let release;

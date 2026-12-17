@@ -6,6 +6,7 @@ import {
 } from '../util.js';
 import { createSeatMap, seatMapLegend } from '../seatmap.js';
 
+const powerText = power => power === 'normal' ? '插座正常' : power === 'faulty' ? '插座故障' : '插座状态未知';
 const pad = (n) => String(n).padStart(2, '0');
 const minOf = (hhmm) => {
   const [hh, mm] = String(hhmm || '').split(':').map(Number);
@@ -30,9 +31,11 @@ function defaultTimes(plan, date) {
 
 export async function renderBook(container, { navigate }) {
   let disposed = false;
+  const timeRanges = new Map();
   let queryId = 0;
   let roomRequest = 0;
   const state = {
+    submitting: false,
     roomDetail: null, availability: null, selectedSeat: null,
     flexible: false, minutes: '60',
     agreed: false, busy: false, dirty: false, bookingKey: null,
@@ -87,7 +90,8 @@ export async function renderBook(container, { navigate }) {
     if (state.flexible) {
       const minutes = Number(state.minutes);
       const minimum = state.context.rule.minMinutes;
-      if (!Number.isInteger(minutes) || minutes < minimum || minutes > minOf(filters.end) - minOf(filters.start)) {
+      const windowMinutes = minOf(filters.end) - minOf(filters.start);
+      if (!/^[0-9]{1,4}$/.test(state.minutes) || minutes < minimum || minutes > windowMinutes) {
         toast(`请填写至少 ${minimum} 分钟且不超过所选范围的整数时长`, 'warn');
         return;
       }
@@ -180,9 +184,12 @@ export async function renderBook(container, { navigate }) {
 
   function changeMode(flexible) {
     if (state.flexible === flexible) return;
+    const { start, end } = state.filters;
+    timeRanges.set(state.flexible, { start, end });
     state.flexible = flexible;
-    if (flexible) {
-      const { start, end } = state.filters;
+    if (timeRanges.has(flexible)) {
+      Object.assign(state.filters, timeRanges.get(flexible));
+    } else if (flexible) {
       state.minutes = String(Math.max(state.context.rule.minMinutes, minOf(end) - minOf(start)));
       const plan = state.roomDetail?.plans?.find(p => p.date === state.filters.date);
       state.filters.end = plan?.end || '22:00';
@@ -193,6 +200,7 @@ export async function renderBook(container, { navigate }) {
   }
 
   async function changeRoom(roomIdValue) {
+    timeRanges.clear();
     state.filters.roomId = roomIdValue;
     state.roomDetail = null;
     invalidateResults();
@@ -203,6 +211,7 @@ export async function renderBook(container, { navigate }) {
   }
 
   function changeDate(value) {
+    timeRanges.clear();
     state.filters.date = value;
     applyDefaultTimes();
     invalidateResults();
@@ -223,6 +232,7 @@ export async function renderBook(container, { navigate }) {
       toast('请先阅读并勾选预约规则', 'warn');
       return;
     }
+    state.submitting = true;
     state.busy = true;
     root.inert = true;
     renderAll();
@@ -276,6 +286,7 @@ export async function renderBook(container, { navigate }) {
       toast(message, 'error');
       await query({ preserveSelection: true });
     } finally {
+      state.submitting = false;
       root.inert = false;
       state.busy = false;
       renderAll();
@@ -423,13 +434,14 @@ export async function renderBook(container, { navigate }) {
       h('div', { class: 'card-head' },
         h('div', {},
           h('h2', {}, '推荐方案'),
-          h('p', { class: 'card-sub' }, '每段空闲从最早可用时间开始，优先展示不同起点，同一时间按座位偏好排序。'),
+          h('p', { class: 'card-sub' }, '每段空档从最早可用时间开始。优先列出不同时间，同一时间按你的座位偏好排序。'),
         ),
       ),
       h('div', { class: 'card-body stack' },
         data ? h('div', { class: 'row small muted' },
           data.openPlan ? h('span', { class: 'badge blue plain' }, `开放 ${data.openPlan.start}—${data.openPlan.end}`) : null,
           h('span', {}, `当日剩余 ${data.quota.remainingCount} 次，${data.quota.remainingMinutes} 分钟`),
+          h('span', {}, `查询时间 ${data.queryTimeText}`),
         ) : null,
         options.length ? h('div', { class: 'recommend-list' },
           options.map(option => {
@@ -440,7 +452,7 @@ export async function renderBook(container, { navigate }) {
                 h('div', { class: 'row' },
                   h('strong', { class: 'name' }, range),
                   h('strong', {}, option.code),
-                  option.rank === 1 ? h('span', { class: 'badge blue plain' }, '最早可约') : null,
+                  option.rank === 1 ? h('span', { class: 'badge blue plain' }, option.recommendReason) : null,
                 ),
                 h('button', {
                   class: 'btn sm ' + (active ? 'soft' : 'primary'), type: 'button',
@@ -450,7 +462,7 @@ export async function renderBook(container, { navigate }) {
               ),
               h('div', { class: 'row small muted' },
                 option.nearWindow ? h('span', { class: 'badge green plain' }, '靠窗') : null,
-                h('span', {}, option.power === 'normal' ? '插座正常' : option.power === 'faulty' ? '插座故障' : '插座状态未知'),
+                h('span', {}, powerText(option.power)),
                 option.distanceMeters != null
                   ? h('span', {}, `距${data.entrance === 'E' ? '东' : '西'}入口约 ${option.distanceMeters} 米`) : null,
               ),
@@ -510,7 +522,7 @@ export async function renderBook(container, { navigate }) {
         seat
           ? h('div', { class: 'row', style: { gap: '6px' } },
             seat.nearWindow ? h('span', { class: 'badge gray plain' }, '靠窗') : null,
-            h('span', { class: `badge ${seat.power === 'normal' ? 'gray' : 'amber'} plain` }, seat.power === 'normal' ? '插座正常' : '插座故障'),
+            h('span', { class: `badge ${seat.power === 'normal' ? 'gray' : 'amber'} plain` }, powerText(seat.power)),
             seat.distanceMeters != null ? h('span', { class: 'badge gray plain' }, `距入口 ${seat.distanceMeters} 米`) : null,
           )
           : null,
@@ -540,7 +552,7 @@ export async function renderBook(container, { navigate }) {
           : null,
         h('label', { class: 'check' },
           h('input', {
-            type: 'checkbox', checked: state.agreed, required: true,
+            type: 'checkbox', checked: state.agreed, required: true, disabled: !seat || state.busy,
             on: { change: (event) => { state.agreed = event.target.checked; renderAll(); } },
           }),
           h('span', { class: 'text' }, '我已阅读并同意预约规则', requiredMark()),
@@ -552,19 +564,19 @@ export async function renderBook(container, { navigate }) {
           class: 'btn primary block', type: 'button',
           disabled: state.busy || !seat || !state.agreed || !data || data.restricted,
           on: { click: submitBooking },
-        }, state.busy ? '提交中…' : '确认预约'),
+        }, state.submitting ? '提交中…' : '确认预约'),
       ),
     );
   }
 
   function renderQueryFeedback() {
-    if (state.dirty && state.flexible) return null;
+    if (state.flexible) return null;
     if (state.dirty) {
       return h('div', { class: 'notice warn', role: 'status' },
         '查询条件已修改，请点击“查询座位”查看最新结果。');
     }
     const data = state.availability;
-    if (state.flexible || !data?.open) return null;
+    if (!data?.open) return null;
     const available = data.seats.filter((seat) => seat.state === 'available').length;
     return h('div', { class: 'small muted', role: 'status' }, `${available} 个座位可预约`);
   }
