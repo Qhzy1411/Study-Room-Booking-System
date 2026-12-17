@@ -1,18 +1,19 @@
 import { all, get } from '../db.js';
 import { now } from '../clock.js';
-import { badRequest } from '../errors.js';
-import { dateStr, fmt, parseDate, addDaysLocal } from '../time.js';
+import { badRequest, forbidden } from '../errors.js';
+import { dateStr, fmt, parseDate, addDaysLocal, MINUTE, timeStr } from '../time.js';
 import {
+  ACTIVE_SQL,
   requireRoom,
   currentRule,
   overlappingSeatReservations,
   suspensionsForSeat,
-  facilityOf,
   activeLimit,
   quotaUsage,
   toRuleDto,
   validateIntervalInput,
 } from './shared.js';
+import { findOpenings } from './slots.js';
 import { computeRoute } from '../roommap.js';
 
 function getRoomMap(roomId) {
@@ -58,6 +59,72 @@ function rankSeats(candidates, preference) {
       : (seat.distanceMeters ?? Infinity);
     return { ...seat, score: [priority, seat.code] };
   }).sort((a, b) => a.score[0] - b.score[0] || a.code.localeCompare(b.code));
+}
+
+// 只取影响本次查询的时间段。本人在其他场地的预约也会占用本人的时间。
+function busyIntervals(roomId, userId, from, until) {
+  const rows = all(
+    `SELECT s.seat_id, s.start_ts, s.end_ts, r.user_id = ? AS mine
+       FROM reservation_segments s JOIN reservations r ON r.id = s.reservation_id
+      WHERE (r.room_id = ? OR r.user_id = ?) AND r.status IN ${ACTIVE_SQL}
+        AND s.closed_reason IS NULL AND s.start_ts < ? AND s.end_ts > ?
+      UNION ALL
+     SELECT seat_id, start_ts, end_ts, 0 FROM suspensions
+      WHERE room_id = ? AND status = 'active' AND start_ts < ? AND end_ts > ?`,
+    userId, roomId, userId, until, from, roomId, until, from,
+  );
+  const mine = [];
+  const bySeat = new Map();
+  for (const row of rows) {
+    if (row.mine) mine.push(row);
+    else {
+      if (!bySeat.has(row.seat_id)) bySeat.set(row.seat_id, []);
+      bySeat.get(row.seat_id).push(row);
+    }
+  }
+  return seatId => mine.concat(bySeat.get(seatId) || []);
+}
+
+function flexibleOptions(base, user, interval, plan, seats, minutes, ts) {
+  const { rule, quota, date, needPower, preference, room } = base;
+  const empty = emptyReason => ({ ...base, emptyReason });
+  if (user.role !== 'student') throw forbidden('只有学生账号可以查询弹性时段');
+  if (!Number.isInteger(minutes) || minutes < rule.minMinutes || minutes <= 0) {
+    throw badRequest(`连续时长须为整数分钟，至少 ${rule.minMinutes} 分钟`);
+  }
+  if (minutes > interval.endMin - interval.startMin) throw badRequest('连续时长超出了所选时间范围');
+  if (date < dateStr(ts) || date > addDaysLocal(dateStr(ts), rule.advanceDays - 1)) {
+    throw badRequest('请选择预约窗口内的日期');
+  }
+  if (!plan) return empty('该日期没有开放计划，请选择其他日期或自习室。');
+  if (base.restricted) return empty('当前有预约限制，暂不能预约。');
+  if (quota.remainingCount < 1) return empty('当天预约次数已用完，请选择其他日期。');
+  if (minutes > quota.remainingMinutes) return empty(`当天还可预约 ${quota.remainingMinutes} 分钟，请调整时长或日期。`);
+
+  const from = Math.max(ts, interval.startTs, interval.dateTs + plan.start_min * MINUTE);
+  const until = Math.min(interval.endTs, interval.dateTs + plan.end_min * MINUTE);
+  if (from + minutes * MINUTE > until) return empty('所选范围内剩余开放时间不足，请调整时间或日期。');
+  const busyFor = busyIntervals(room.id, user.id, from, until);
+  const options = [];
+  for (const seat of rankSeats(seats, preference)) {
+    if (needPower && seat.power !== 'normal') continue;
+    for (const start of findOpenings(from, until, minutes, busyFor(seat.id))) {
+      options.push({ ...seat, start: timeStr(start), end: timeStr(start + minutes * MINUTE) });
+    }
+  }
+  if (!options.length) {
+    return empty(`暂时没有${needPower ? '插座正常且' : ''}可连续使用 ${minutes} 分钟的座位，请调整时间范围或时长。`);
+  }
+  // 同一开始时间保留偏好顺序，先给出不同起点，空余名额再补同一时间的其他座位。
+  options.sort((a, b) => a.start.localeCompare(b.start));
+  const first = [], other = [];
+  for (const option of options) {
+    (option.start === first.at(-1)?.start ? other : first).push(option);
+  }
+  base.recommendations = first.concat(other).slice(0, 3).sort((a, b) => a.start.localeCompare(b.start)).map((seat, i) => ({
+    ...seat, rank: i + 1, recommendReason: i === 0 ? '最早可约' : '可选方案',
+  }));
+  return base;
 }
 
 /**
@@ -125,32 +192,35 @@ function queryAvailability(user, params) {
     emptyReason: null,
   };
 
-  const seats = all('SELECT * FROM seats WHERE room_id = ? AND archived = 0 ORDER BY code', roomId);
-  const candidates = [];
-  for (const seat of seats) {
-    const entry = {
-      id: seat.id,
-      code: seat.code,
-      nearWindow: !!seat.near_window,
-      x: layout?.x ?? null,
-      y: layout?.y ?? null,
-      side: layout?.side ?? null,
-      power: facilityOf(seat.id, 'power')?.status || 'normal',
-      state: 'available',
-      reason: null,
-      distanceMeters: null,
+  const rows = all(
+    `SELECT s.*, f.status AS power FROM seats s
+       LEFT JOIN facilities f ON f.seat_id = s.id AND f.kind = 'power'
+      WHERE s.room_id = ? AND s.archived = 0 ORDER BY s.code`, roomId,
+  );
+  const seats = rows.map(seat => {
+    const route = plan && map ? computeRoute(map, seat.code, entrance) : null;
+    return {
+      id: seat.id, code: seat.code, nearWindow: !!seat.near_window,
+      power: seat.power ?? (params.durationMinutes === undefined ? 'normal' : 'unknown'), state: 'available', reason: null,
+      distanceMeters: route?.available ? route.distanceMeters : null,
     };
+  });
+  if (params.durationMinutes !== undefined) {
+    if (room.archived) throw badRequest('该自习室已归档，不能预约');
+    if (typeof params.durationMinutes !== 'string' || !/^[0-9]{1,4}$/.test(params.durationMinutes)) {
+      throw badRequest('请填写有效的连续时长（整数分钟）');
+    }
+    base.durationMinutes = Number(params.durationMinutes);
+    return flexibleOptions(base, user, interval, plan, seats, base.durationMinutes, ts);
+  }
 
+  const candidates = [];
+  for (const entry of seats) {
     if (!plan) {
       entry.state = 'closed';
       entry.reason = '当日无开放计划';
       base.seats.push(entry);
       continue;
-    }
-
-    if (map) {
-      const route = computeRoute(map, seat.code, entrance);
-      if (route?.available) entry.distanceMeters = route.distanceMeters;
     }
 
     if (startTs < plan.start_min * 60000 + parseDate(date) || endTs > parseDate(date) + plan.end_min * 60000) {
@@ -160,7 +230,7 @@ function queryAvailability(user, params) {
       continue;
     }
 
-    const suspensions = suspensionsForSeat(seat.id, startTs, endTs);
+    const suspensions = suspensionsForSeat(entry.id, startTs, endTs);
     if (suspensions.length) {
       entry.state = 'suspended';
       entry.reason = `停用：${suspensions[0].reason}`;
@@ -168,7 +238,7 @@ function queryAvailability(user, params) {
       continue;
     }
 
-    const occupied = overlappingSeatReservations(seat.id, startTs, endTs);
+    const occupied = overlappingSeatReservations(entry.id, startTs, endTs);
     if (occupied.length) {
       entry.state = 'occupied';
       entry.reason = '该时段已不可预约';

@@ -254,6 +254,7 @@ router.get('/availability', requireAuth, route((req, res) => {
     needPower: req.query.needPower === 'true' || req.query.needPower === '1',
     entrance: req.query.entrance,
     preference: req.query.preference,
+    durationMinutes: req.query.durationMinutes,
   });
   res.json(data);
 }));
