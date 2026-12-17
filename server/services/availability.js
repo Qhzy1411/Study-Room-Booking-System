@@ -1,7 +1,7 @@
 import { all, get } from '../db.js';
 import { now } from '../clock.js';
 import { badRequest } from '../errors.js';
-import { dateStr, fmt, parseDate, addDaysLocal, parseTime } from '../time.js';
+import { dateStr, fmt, parseDate, addDaysLocal } from '../time.js';
 import {
   requireRoom,
   currentRule,
@@ -49,6 +49,15 @@ function suspensionSummary(rows) {
     start: fmt(rows[0].start_ts),
     end: fmt(rows[0].end_ts),
   };
+}
+
+function rankSeats(candidates, preference) {
+  return candidates.map(seat => {
+    const priority = preference === 'window'
+      ? (seat.nearWindow ? 0 : 1)
+      : (seat.distanceMeters ?? Infinity);
+    return { ...seat, score: [priority, seat.code] };
+  }).sort((a, b) => a.score[0] - b.score[0] || a.code.localeCompare(b.code));
 }
 
 /**
@@ -117,24 +126,8 @@ function queryAvailability(user, params) {
   };
 
   const seats = all('SELECT * FROM seats WHERE room_id = ? AND archived = 0 ORDER BY code', roomId);
-  const durations = {
-    startMin: parseTime(params.start),
-    endMin: parseTime(params.end),
-  };
-
-  const routeCache = new Map();
-  const distanceFor = (code) => {
-    if (!map) return null;
-    if (routeCache.has(code)) return routeCache.get(code);
-    const route = computeRoute(map, code, entrance);
-    const distance = route?.available ? route.distanceMeters : null;
-    routeCache.set(code, distance);
-    return distance;
-  };
-
   const candidates = [];
   for (const seat of seats) {
-    const layout = map?.seats?.[seat.code] || null;
     const entry = {
       id: seat.id,
       code: seat.code,
@@ -155,7 +148,10 @@ function queryAvailability(user, params) {
       continue;
     }
 
-    entry.distanceMeters = distanceFor(seat.code);
+    if (map) {
+      const route = computeRoute(map, seat.code, entrance);
+      if (route?.available) entry.distanceMeters = route.distanceMeters;
+    }
 
     if (startTs < plan.start_min * 60000 + parseDate(date) || endTs > parseDate(date) + plan.end_min * 60000) {
       entry.state = 'closed';
@@ -215,24 +211,7 @@ function queryAvailability(user, params) {
     return base;
   }
 
-  const scored = candidates.map((seat) => {
-    let primary;
-    if (preference === 'window') {
-      primary = seat.nearWindow ? 0 : 1;
-    } else {
-      primary = seat.distanceMeters == null ? Number.POSITIVE_INFINITY : seat.distanceMeters;
-    }
-    return { ...seat, score: [primary, seat.code] };
-  });
-  scored.sort((a, b) => {
-    if (a.score[0] !== b.score[0]) {
-      if (a.score[0] === Number.POSITIVE_INFINITY) return 1;
-      if (b.score[0] === Number.POSITIVE_INFINITY) return -1;
-      return a.score[0] - b.score[0];
-    }
-    return a.score[1].localeCompare(b.score[1], 'zh-CN');
-  });
-
+  const scored = rankSeats(candidates, preference);
   const recommended = scored.slice(0, 3).map((seat, index) => ({
     ...seat,
     rank: index + 1,
