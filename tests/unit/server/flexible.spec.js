@@ -100,3 +100,41 @@ it('当天已过去的时间、闭馆时间均不可用，临近闭馆允许刚�
   expect(result.json.recommendations[0]).toMatchObject({start:'20:00', end:'22:00'});
   expect((await search({date:day, start:'20:01', end:'23:00'})).json.recommendations).toEqual([]);
 });
+
+it('无排班、场地限制和用完次数时不推荐，条件解除后可以再查', async () => {
+  const day = addDaysLocal(today, 5);
+  const student = createApiClient(server.base);
+  const user = await student.login('u03');
+  db.prepare(`INSERT INTO limits(id,user_id,room_scope,start_ts,end_ts,reason,created_by,created_at)
+    VALUES('flex-limit',?,'R1',?,?,'测试限制','S1',?)`).run(user.id, at(today,'08:00'), at(day,'22:00'), at(today,'08:00'));
+  const restricted = (await search({date:day}, student)).json;
+  expect(restricted.restricted).toBe(true);
+  expect(restricted.recommendations).toEqual([]);
+  db.prepare("UPDATE limits SET revoked_at=? WHERE id='flex-limit'").run(at(today,'10:10'));
+  for (const h of ['08','09','10','11']) {
+    const result = await book(student, 'R1-A01', h + ':00', h + ':30', day);
+    expect(result.status).toBe(201);
+  }
+  const exhausted = (await search({date:day}, student)).json;
+  expect(exhausted.quota.remainingMinutes).toBe(120);
+  expect(exhausted.emptyReason).toContain('次数已用完');
+  expect(exhausted.recommendations).toEqual([]);
+  db.prepare("DELETE FROM open_plans WHERE date=? AND room_id='R1'").run(day);
+  expect((await search({date:day})).json.emptyReason).toContain('没有开放计划');
+});
+
+it('同一起点沿用靠窗和入口距离排序，缺少插座记录时不保证供电', async () => {
+  const day = addDaysLocal(today, 6);
+  for (const preference of ['near', 'window']) {
+    const fixed = await me.get(`/availability?roomId=R1&date=${day}&start=14:00&end=16:00&needPower=true&preference=${preference}&entrance=E`);
+    const flex = await search({date:day, preference, entrance:'E'});
+    expect(flex.json.recommendations.map(r => r.id)).toEqual(fixed.json.recommendations.map(r => r.id));
+  }
+  db.exec("DELETE FROM facilities WHERE seat_id='R1-A02' AND kind='power'");
+  try {
+    const result = await search({date:day});
+    expect(result.json.recommendations.map(r => r.code)).toEqual(['A01', 'A03']);
+  } finally {
+    db.prepare("INSERT INTO facilities(seat_id,kind,status,updated_at) VALUES('R1-A02','power','normal',?)").run(at(today,'10:10'));
+  }
+});

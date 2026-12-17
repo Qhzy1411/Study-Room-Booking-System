@@ -52,6 +52,22 @@ function suspensionSummary(rows) {
   };
 }
 
+function roomSeats(roomId, map, entrance, missingPower) {
+  const rows = all(
+    `SELECT s.*, f.status AS power FROM seats s
+       LEFT JOIN facilities f ON f.seat_id = s.id AND f.kind = 'power'
+      WHERE s.room_id = ? AND s.archived = 0 ORDER BY s.code`, roomId,
+  );
+  return rows.map(seat => {
+    const route = map ? computeRoute(map, seat.code, entrance) : null;
+    return {
+      id: seat.id, code: seat.code, nearWindow: !!seat.near_window,
+      power: seat.power ?? missingPower, state: 'available', reason: null,
+      distanceMeters: route?.available ? route.distanceMeters : null,
+    };
+  });
+}
+
 function rankSeats(candidates, preference) {
   return candidates.map(seat => {
     const priority = preference === 'window'
@@ -85,8 +101,8 @@ function busyIntervals(roomId, userId, from, until) {
   return seatId => mine.concat(bySeat.get(seatId) || []);
 }
 
-function flexibleOptions(base, user, interval, plan, seats, minutes, ts) {
-  const { rule, quota, date, needPower, preference, room } = base;
+function flexibleOptions(base, user, interval, plan, map) {
+  const { rule, quota, date, needPower, preference, room, durationMinutes: minutes, queryTime: ts } = base;
   const empty = emptyReason => ({ ...base, emptyReason });
   if (user.role !== 'student') throw forbidden('只有学生账号可以查询弹性时段');
   if (!Number.isInteger(minutes) || minutes < rule.minMinutes || minutes <= 0) {
@@ -104,6 +120,7 @@ function flexibleOptions(base, user, interval, plan, seats, minutes, ts) {
   const from = Math.max(ts, interval.startTs, interval.dateTs + plan.start_min * MINUTE);
   const until = Math.min(interval.endTs, interval.dateTs + plan.end_min * MINUTE);
   if (from + minutes * MINUTE > until) return empty('所选范围内剩余开放时间不足，请调整时间或日期。');
+  const seats = roomSeats(room.id, map, base.entrance, 'unknown');
   const busyFor = busyIntervals(room.id, user.id, from, until);
   const options = [];
   for (const seat of rankSeats(seats, preference)) {
@@ -116,13 +133,15 @@ function flexibleOptions(base, user, interval, plan, seats, minutes, ts) {
     return empty(`暂时没有${needPower ? '插座正常且' : ''}可连续使用 ${minutes} 分钟的座位，请调整时间范围或时长。`);
   }
   // 同一开始时间保留偏好顺序，先给出不同起点，空余名额再补同一时间的其他座位。
-  options.sort((a, b) => a.start.localeCompare(b.start));
+  const byStart = (a, b) => a.start.localeCompare(b.start);
   const first = [], other = [];
-  for (const option of options) {
-    (option.start === first.at(-1)?.start ? other : first).push(option);
+  for (const option of options.sort(byStart)) {
+    if (option.start === first.at(-1)?.start) other.push(option);
+    else first.push(option);
   }
-  base.recommendations = first.concat(other).slice(0, 3).sort((a, b) => a.start.localeCompare(b.start)).map((seat, i) => ({
-    ...seat, rank: i + 1, recommendReason: i === 0 ? '最早可约' : '可选方案',
+  base.recommendations = first.concat(other).slice(0, 3).sort(byStart).map((seat, i) => ({
+    ...seat, rank: i + 1,
+    recommendReason: seat.start === first[0].start ? '最早可约' : '可选方案',
   }));
   return base;
 }
@@ -137,7 +156,7 @@ function queryAvailability(user, params) {
   const interval = validateIntervalInput(params);
   if (interval.error) throw badRequest(interval.error);
   const { startTs, endTs } = interval;
-  const date = params.date;
+  const date = dateStr(interval.dateTs);
   const needPower = params.needPower === true || params.needPower === '1' || params.needPower === 'true';
   const entrance = params.entrance === 'E' ? 'E' : 'W';
   const preference = params.preference === 'window' ? 'window' : 'near';
@@ -192,28 +211,16 @@ function queryAvailability(user, params) {
     emptyReason: null,
   };
 
-  const rows = all(
-    `SELECT s.*, f.status AS power FROM seats s
-       LEFT JOIN facilities f ON f.seat_id = s.id AND f.kind = 'power'
-      WHERE s.room_id = ? AND s.archived = 0 ORDER BY s.code`, roomId,
-  );
-  const seats = rows.map(seat => {
-    const route = plan && map ? computeRoute(map, seat.code, entrance) : null;
-    return {
-      id: seat.id, code: seat.code, nearWindow: !!seat.near_window,
-      power: seat.power ?? (params.durationMinutes === undefined ? 'normal' : 'unknown'), state: 'available', reason: null,
-      distanceMeters: route?.available ? route.distanceMeters : null,
-    };
-  });
   if (params.durationMinutes !== undefined) {
     if (room.archived) throw badRequest('该自习室已归档，不能预约');
     if (typeof params.durationMinutes !== 'string' || !/^[0-9]{1,4}$/.test(params.durationMinutes)) {
       throw badRequest('请填写有效的连续时长（整数分钟）');
     }
     base.durationMinutes = Number(params.durationMinutes);
-    return flexibleOptions(base, user, interval, plan, seats, base.durationMinutes, ts);
+    return flexibleOptions(base, user, interval, plan, map);
   }
 
+  const seats = roomSeats(roomId, plan ? map : null, entrance, 'normal');
   const candidates = [];
   for (const entry of seats) {
     if (!plan) {
