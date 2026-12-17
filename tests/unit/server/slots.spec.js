@@ -20,3 +20,28 @@ it('几段零散时间不能拼成一次连续自习', () => {
 it('当前时间和释放时刻向上取整到可提交的分钟', () => {
   expect(findOpenings(1, 240 * MINUTE, 60, [block(80, 99.2)])).toEqual([MINUTE, 100 * MINUTE]);
 });
+
+it('用逐分钟枚举独立复算一万组空档，覆盖半分钟边界和乱序占用', () => {
+  let seed = 20261217;
+  const random = n => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % n;
+  };
+  for (let i = 0; i < 10000; i++) {
+    const from = random(40) * MINUTE / 2;
+    const until = from + (1 + random(360)) * MINUTE;
+    const minutes = 1 + random(180);
+    const blocks = Array.from({length: random(12)}, () => {
+      const start_ts = (random(840) - 120) * MINUTE / 2;
+      return { start_ts, end_ts: start_ts + (1 + random(180)) * MINUTE / 2 };
+    });
+    const expected = [];
+    let previousFree = false;
+    for (let t = Math.ceil(from / MINUTE) * MINUTE; t + minutes * MINUTE <= until; t += MINUTE) {
+      const free = blocks.every(b => t >= b.end_ts || t + minutes * MINUTE <= b.start_ts);
+      if (free && !previousFree) expected.push(t);
+      previousFree = free;
+    }
+    expect(findOpenings(from, until, minutes, blocks)).toEqual(expected);
+  }
+});
